@@ -1010,7 +1010,7 @@ func TestMainWithOIDC(t *testing.T) {
 	config := fmt.Sprintf(`port: %d
 dbPath: %s
 password: test
-shortUrl: http://short.example.com
+shortUrl: http://short.example.com/
 defaultUrl: http://default.example.com
 oidc:
   issuer: %s
