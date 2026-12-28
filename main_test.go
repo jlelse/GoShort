@@ -208,6 +208,11 @@ func TestShortenHandler(t *testing.T) {
 	})
 
 	t.Run("manual slug already in use", func(t *testing.T) {
+		exists, err := app.slugExists("manual-slug")
+		require.NoError(t, err)
+		if !exists {
+			require.NoError(t, app.insertRedirect("manual-slug", "https://example.org/existing", typUrl))
+		}
 		w := doAuthRequest(t, router, http.MethodPost, "/s", "url=https%3A%2F%2Fexample.org%2Fother&slug=manual-slug")
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 		assert.Contains(t, w.Body.String(), "slug already in use")
@@ -258,6 +263,11 @@ func TestShortenTextHandler(t *testing.T) {
 	})
 
 	t.Run("manual slug already in use", func(t *testing.T) {
+		exists, err := app.slugExists("manual-text")
+		require.NoError(t, err)
+		if !exists {
+			require.NoError(t, app.insertRedirect("manual-text", "existing text", typText))
+		}
 		w := doAuthRequest(t, router, http.MethodPost, "/t", "text=another+text&slug=manual-text")
 		assert.Equal(t, http.StatusBadRequest, w.Code)
 		assert.Contains(t, w.Body.String(), "slug already in use")
@@ -642,10 +652,16 @@ func TestHitsFlushThreshold(t *testing.T) {
 
 	const batch = 501
 	slugs := make([]string, batch)
+	conn := takeConn(t, app)
+	defer app.dbpool.Put(conn)
+	require.NoError(t, sqlitex.ExecuteTransient(conn, "BEGIN", nil))
 	for i := range batch {
 		slugs[i] = fmt.Sprintf("flush-%d", i)
-		require.NoError(t, app.insertRedirect(slugs[i], fmt.Sprintf("https://example.com/%d", i), typUrl))
+		require.NoError(t, sqlitex.Execute(conn, "INSERT INTO redirect (slug, url, type, created) VALUES (?, ?, ?, strftime('%s','now'))", &sqlitex.ExecOptions{
+			Args: []any{slugs[i], fmt.Sprintf("https://example.com/%d", i), typUrl},
+		}))
 	}
+	require.NoError(t, sqlitex.ExecuteTransient(conn, "COMMIT", nil))
 	for _, slug := range slugs {
 		app.hitsChan <- slug
 	}
