@@ -115,23 +115,30 @@ func (a *app) updateSlug(ctx context.Context, url, typeStr, slug string) error {
 }
 
 func (a *app) increaseHits(slug string) {
-	// Try to enqueue; if buffer is full, fall back to an asynchronous DB update so we don't drop hits.
-	select {
-	case a.hitsChan <- slug:
-		return
-	default:
-		// Fallback: update DB in a goroutine (avoid blocking request handling). This ensures we don't drop hits.
-		go func(s string) {
-			a.write.Lock()
-			defer a.write.Unlock()
-			conn, err := a.dbpool.Take(context.Background())
-			if err != nil {
-				return
-			}
-			defer a.dbpool.Put(conn)
-			_ = sqlitex.Execute(conn, "UPDATE redirect SET hits = hits + 1 WHERE slug = ?", &sqlitex.ExecOptions{Args: []any{s}})
-		}(slug)
+	// Try to enqueue while the aggregator is running; if the buffer is full or
+	// the aggregator is shutting down, fall back to an asynchronous DB update so
+	// we don't drop hits or send on a closed channel.
+	a.hitsMu.RLock()
+	if !a.hitsClosed {
+		select {
+		case a.hitsChan <- slug:
+			a.hitsMu.RUnlock()
+			return
+		default:
+		}
 	}
+	a.hitsMu.RUnlock()
+	// Fallback: update DB in a goroutine (avoid blocking request handling). This ensures we don't drop hits.
+	go func(s string) {
+		a.write.Lock()
+		defer a.write.Unlock()
+		conn, err := a.dbpool.Take(context.Background())
+		if err != nil {
+			return
+		}
+		defer a.dbpool.Put(conn)
+		_ = sqlitex.Execute(conn, "UPDATE redirect SET hits = hits + 1 WHERE slug = ?", &sqlitex.ExecOptions{Args: []any{s}})
+	}(slug)
 }
 
 func (a *app) slugExists(slug string) (exists bool, err error) {

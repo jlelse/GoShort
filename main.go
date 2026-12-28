@@ -31,8 +31,10 @@ type app struct {
 	write    sync.Mutex
 	shutdown gsd.Shutdowner
 	// hits aggregation
-	hitsChan chan string
-	hitsWG   sync.WaitGroup
+	hitsChan   chan string
+	hitsWG     sync.WaitGroup
+	hitsMu     sync.RWMutex
+	hitsClosed bool
 }
 
 type config struct {
@@ -313,7 +315,10 @@ func (a *app) startHitsAggregator() {
 	})
 	// ensure aggregator is stopped on shutdown
 	a.shutdown.Add(func() {
+		a.hitsMu.Lock()
+		a.hitsClosed = true
 		close(a.hitsChan)
+		a.hitsMu.Unlock()
 		// wait for goroutine to finish
 		a.hitsWG.Wait()
 	})

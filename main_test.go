@@ -1061,3 +1061,30 @@ func freePort(t *testing.T) int {
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port
 }
+
+func TestShutdownWithRequestsInFlight(t *testing.T) {
+	app := testApp(t)
+	router := app.initRouter()
+
+	const workers = 16
+	const requestsPerWorker = 25
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			<-start
+			for range requestsPerWorker {
+				req := httptest.NewRequest(http.MethodGet, "/source", nil)
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+			}
+		}()
+	}
+
+	close(start)
+	time.Sleep(5 * time.Millisecond)
+	app.shutdown.ShutdownAndWait()
+	wg.Wait()
+}
