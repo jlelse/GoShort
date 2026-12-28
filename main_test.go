@@ -530,10 +530,12 @@ func TestListSorting(t *testing.T) {
 	for _, s := range seed {
 		require.NoError(t, app.insertRedirect(s.slug, s.url, typUrl))
 		conn := takeConn(t, app)
-		require.NoError(t, sqlitex.Execute(conn, "UPDATE redirect SET created = ?, hits = ? WHERE slug = ?", &sqlitex.ExecOptions{
-			Args: []any{now - s.age, s.hits, s.slug},
-		}))
-		app.dbpool.Put(conn)
+		func() {
+			defer app.dbpool.Put(conn)
+			require.NoError(t, sqlitex.Execute(conn, "UPDATE redirect SET created = ?, hits = ? WHERE slug = ?", &sqlitex.ExecOptions{
+				Args: []any{now - s.age, s.hits, s.slug},
+			}))
+		}()
 	}
 
 	slugCell := func(slug string) string { return `title="` + slug + `">` + slug + `</td>` }
@@ -633,6 +635,26 @@ func TestHitsAggregator(t *testing.T) {
 
 	waitForHits(t, app, "source", initial+count, 2*time.Second)
 	assert.Equal(t, initial+count, readHits(t, app, "source"))
+}
+
+func TestHitsFlushThreshold(t *testing.T) {
+	app := testApp(t)
+
+	const batch = 501
+	slugs := make([]string, batch)
+	for i := range batch {
+		slugs[i] = fmt.Sprintf("flush-%d", i)
+		require.NoError(t, app.insertRedirect(slugs[i], fmt.Sprintf("https://example.com/%d", i), typUrl))
+	}
+	for _, slug := range slugs {
+		app.hitsChan <- slug
+	}
+
+	// More than 500 distinct slugs in one batch trigger an immediate flush.
+	waitForHits(t, app, slugs[0], 1, 2*time.Second)
+	waitForHits(t, app, slugs[batch-1], 1, 2*time.Second)
+	assert.Equal(t, 1, readHits(t, app, slugs[0]))
+	assert.Equal(t, 1, readHits(t, app, slugs[batch-1]))
 }
 
 func TestHitsNoDrop(t *testing.T) {
@@ -964,6 +986,56 @@ func TestMainServerLifecycle(t *testing.T) {
 	assert.Contains(t, out, fmt.Sprintf("Listening to :%d", port))
 	assert.Contains(t, out, "Stopped server")
 	assert.Contains(t, out, "Closed database")
+}
+
+func TestMainWithOIDC(t *testing.T) {
+	fake := newFakeOIDCProvider(t)
+	port := freePort(t)
+	config := fmt.Sprintf(`port: %d
+dbPath: %s
+password: test
+shortUrl: http://short.example.com
+defaultUrl: http://default.example.com
+oidc:
+  issuer: %s
+  clientId: %s
+  clientSecret: secret
+`, port, filepath.Join(t.TempDir(), "data.db"), fake.server.URL, fake.clientID)
+	cmd := mainCommand(writeMainConfig(t, config))
+	output := &lockedBuffer{}
+	cmd.Stdout = output
+	cmd.Stderr = output
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	done := waitForServer(t, cmd, baseURL, output)
+
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(baseURL + "/l")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
+	assert.Equal(t, "/oidc/login?redirect=%2Fl", resp.Header.Get("Location"))
+
+	require.NoError(t, cmd.Process.Signal(os.Interrupt))
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down in time")
+	}
+	assert.Contains(t, output.String(), "Stopped server")
 }
 
 func freePort(t *testing.T) int {

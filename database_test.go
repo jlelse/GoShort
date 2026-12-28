@@ -115,7 +115,7 @@ func TestIncreaseHits(t *testing.T) {
 		assert.Equal(t, initial+10, readHits(t, app, "source"))
 	})
 
-	t.Run("fallback persists hits when queue is full", func(t *testing.T) {
+	t.Run("fallback persists hits when channel cannot accept", func(t *testing.T) {
 		shared := testApp(t)
 		initial := readHits(t, shared, "source")
 

@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -342,31 +343,33 @@ func TestOIDCSessionCookie(t *testing.T) {
 func TestOIDCCookieAttributes(t *testing.T) {
 	now := time.Now()
 	for _, secure := range []bool{false, true} {
-		provider := &oidcProvider{secret: []byte("secret"), secure: secure}
+		t.Run(fmt.Sprintf("secure=%v", secure), func(t *testing.T) {
+			provider := &oidcProvider{secret: []byte("secret"), secure: secure}
 
-		session := provider.sessionCookie(now)
-		assert.Equal(t, sessionCookieName, session.Name)
-		assert.Equal(t, "/", session.Path)
-		assert.Equal(t, int(sessionLifetime.Seconds()), session.MaxAge)
-		assert.True(t, session.HttpOnly)
-		assert.Equal(t, http.SameSiteLaxMode, session.SameSite)
-		assert.Equal(t, secure, session.Secure)
+			session := provider.sessionCookie(now)
+			assert.Equal(t, sessionCookieName, session.Name)
+			assert.Equal(t, "/", session.Path)
+			assert.Equal(t, int(sessionLifetime.Seconds()), session.MaxAge)
+			assert.True(t, session.HttpOnly)
+			assert.Equal(t, http.SameSiteLaxMode, session.SameSite)
+			assert.Equal(t, secure, session.Secure)
 
-		temporary := provider.temporaryCookie(oidcStateCookie, "state")
-		assert.Equal(t, oidcStateCookie, temporary.Name)
-		assert.Equal(t, int(oidcCookieLifetime.Seconds()), temporary.MaxAge)
-		assert.True(t, temporary.HttpOnly)
-		assert.Equal(t, secure, temporary.Secure)
+			temporary := provider.temporaryCookie(oidcStateCookie, "state")
+			assert.Equal(t, oidcStateCookie, temporary.Name)
+			assert.Equal(t, int(oidcCookieLifetime.Seconds()), temporary.MaxAge)
+			assert.True(t, temporary.HttpOnly)
+			assert.Equal(t, secure, temporary.Secure)
 
-		cleared := provider.clearCookie(oidcStateCookie)
-		assert.Empty(t, cleared.Value)
-		assert.Equal(t, -1, cleared.MaxAge)
-		assert.True(t, cleared.HttpOnly)
-		assert.Equal(t, secure, cleared.Secure)
+			cleared := provider.clearCookie(oidcStateCookie)
+			assert.Empty(t, cleared.Value)
+			assert.Equal(t, -1, cleared.MaxAge)
+			assert.True(t, cleared.HttpOnly)
+			assert.Equal(t, secure, cleared.Secure)
 
-		req := httptest.NewRequest("GET", "http://example.com/l", nil)
-		req.AddCookie(session)
-		assert.True(t, provider.validSession(req))
+			req := httptest.NewRequest("GET", "http://example.com/l", nil)
+			req.AddCookie(session)
+			assert.True(t, provider.validSession(req))
+		})
 	}
 }
 
