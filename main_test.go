@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -882,6 +883,15 @@ func runMainExpectFailure(t *testing.T, configYAML string) (int, string) {
 	return exitErr.ExitCode(), string(out)
 }
 
+func assertShutdownLogOrder(t *testing.T, out string) {
+	t.Helper()
+	stopped := strings.Index(out, "Stopped server")
+	closed := strings.Index(out, "Closed database")
+	require.NotEqual(t, -1, stopped, "missing \"Stopped server\" log\n%s", out)
+	require.NotEqual(t, -1, closed, "missing \"Closed database\" log\n%s", out)
+	assert.Less(t, stopped, closed, "server must stop before the database closes")
+}
+
 func TestMainConfigErrors(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -934,7 +944,8 @@ func waitForServer(t *testing.T, cmd *exec.Cmd, baseURL string, output *lockedBu
 	go func() { done <- cmd.Wait() }()
 
 	client := &http.Client{
-		Timeout: time.Second,
+		Timeout:   time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -948,6 +959,7 @@ func waitForServer(t *testing.T, cmd *exec.Cmd, baseURL string, output *lockedBu
 		}
 		resp, err := client.Get(baseURL + "/")
 		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			return done
 		}
@@ -979,13 +991,15 @@ func TestMainServerLifecycle(t *testing.T) {
 	done := waitForServer(t, cmd, baseURL, output)
 
 	client := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 	resp, err := client.Get(baseURL + "/")
 	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
 	assert.Equal(t, "http://default.example.com", resp.Header.Get("Location"))
@@ -995,13 +1009,12 @@ func TestMainServerLifecycle(t *testing.T) {
 	case err := <-done:
 		assert.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("server did not shut down in time")
+		t.Fatalf("server did not shut down in time\n%s", output.String())
 	}
 
 	out := output.String()
 	assert.Contains(t, out, fmt.Sprintf("Listening to :%d", port))
-	assert.Contains(t, out, "Stopped server")
-	assert.Contains(t, out, "Closed database")
+	assertShutdownLogOrder(t, out)
 }
 
 func TestMainWithOIDC(t *testing.T) {
@@ -1033,25 +1046,36 @@ oidc:
 	done := waitForServer(t, cmd, baseURL, output)
 
 	client := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 	resp, err := client.Get(baseURL + "/l")
 	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
 	assert.Equal(t, "/oidc/login?redirect=%2Fl", resp.Header.Get("Location"))
+
+	loginResp, err := client.Get(baseURL + resp.Header.Get("Location"))
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, loginResp.Body)
+	_ = loginResp.Body.Close()
+	require.Equal(t, http.StatusSeeOther, loginResp.StatusCode)
+	authURL, err := url.Parse(loginResp.Header.Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "http://short.example.com/oidc/callback", authURL.Query().Get("redirect_uri"))
 
 	require.NoError(t, cmd.Process.Signal(os.Interrupt))
 	select {
 	case err := <-done:
 		assert.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("server did not shut down in time")
+		t.Fatalf("server did not shut down in time\n%s", output.String())
 	}
-	assert.Contains(t, output.String(), "Stopped server")
+	assertShutdownLogOrder(t, output.String())
 }
 
 func freePort(t *testing.T) int {
@@ -1062,29 +1086,113 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-func TestShutdownWithRequestsInFlight(t *testing.T) {
+func hitsFromDatabaseFile(t *testing.T, dbPath, slug string) int {
+	t.Helper()
+	pool, err := sqlitex.NewPool(dbPath, sqlitex.PoolOptions{Flags: sqlite.OpenReadWrite})
+	require.NoError(t, err)
+	defer pool.Close()
+	conn, err := pool.Take(context.Background())
+	require.NoError(t, err)
+	defer pool.Put(conn)
+	hits := -1
+	require.NoError(t, sqlitex.Execute(conn, "SELECT hits FROM redirect WHERE slug = ?", &sqlitex.ExecOptions{
+		Args: []any{slug},
+		ResultFunc: func(stmt *sqlite.Stmt) error {
+			hits = stmt.ColumnInt(0)
+			return nil
+		},
+	}))
+	require.NotEqual(t, -1, hits)
+	return hits
+}
+
+func TestShutdownDrainsRequestsAndFlushesHits(t *testing.T) {
 	app := testApp(t)
 	router := app.initRouter()
+	requestStarted := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("slow") == "1" {
+			close(requestStarted)
+			<-releaseRequest
+		}
+		router.ServeHTTP(w, r)
+	})
+	httpServer := &http.Server{Handler: handler}
+	app.serverMu.Lock()
+	app.httpServer = httpServer
+	app.serverMu.Unlock()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = httpServer.Serve(listener) }()
 
-	const workers = 16
-	const requestsPerWorker = 25
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			<-start
-			for range requestsPerWorker {
-				req := httptest.NewRequest(http.MethodGet, "/source", nil)
-				w := httptest.NewRecorder()
-				router.ServeHTTP(w, req)
-			}
-		}()
+	initial := readHits(t, app, "source")
+	baseURL := "http://" + listener.Addr().String()
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
-	close(start)
-	time.Sleep(5 * time.Millisecond)
-	app.shutdown.ShutdownAndWait()
-	wg.Wait()
+	responseCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := client.Get(baseURL + "/source?slow=1")
+		if err != nil {
+			errCh <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		responseCh <- resp
+	}()
+
+	select {
+	case <-requestStarted:
+	case err := <-errCh:
+		t.Fatalf("request failed before reaching handler: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach handler in time")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		app.shutdown.ShutdownAndWait()
+		close(shutdownDone)
+	}()
+
+	// Wait until the shutdown has closed the listener while the request is still held.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		conn, dialErr := net.DialTimeout("tcp", listener.Addr().String(), 50*time.Millisecond)
+		if dialErr != nil {
+			break
+		}
+		_ = conn.Close()
+		require.False(t, time.Now().After(deadline), "listener did not close during shutdown")
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Let the in-flight request finish while shutdown is draining.
+	close(releaseRequest)
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("in-flight request failed during shutdown: %v", err)
+	case resp := <-responseCh:
+		assert.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight request did not finish")
+	}
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+
+	persisted := hitsFromDatabaseFile(t, app.config.DBPath, "source")
+	assert.Equal(t, initial+1, persisted, "hits of the drained request must be flushed before the database closes")
 }

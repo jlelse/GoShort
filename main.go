@@ -25,11 +25,13 @@ import (
 )
 
 type app struct {
-	config   *config
-	dbpool   *sqlitex.Pool
-	oidc     *oidcProvider
-	write    sync.Mutex
-	shutdown gsd.Shutdowner
+	config     *config
+	dbpool     *sqlitex.Pool
+	oidc       *oidcProvider
+	write      sync.Mutex
+	shutdown   gsd.Shutdowner
+	serverMu   sync.Mutex
+	httpServer *http.Server // guarded by serverMu
 	// hits aggregation
 	hitsChan   chan string
 	hitsWG     sync.WaitGroup
@@ -131,14 +133,9 @@ func main() {
 		ReadTimeout:  5 * time.Minute,
 		WriteTimeout: 5 * time.Minute,
 	}
-	app.shutdown.Add(func() {
-		toc, c := context.WithTimeout(context.Background(), 5*time.Second)
-		defer c()
-		if err := httpServer.Shutdown(toc); err != nil {
-			log.Println("Error on server shutdown:", err.Error())
-		}
-		log.Println("Stopped server")
-	})
+	app.serverMu.Lock()
+	app.httpServer = httpServer
+	app.serverMu.Unlock()
 	go func() {
 		fmt.Println("Listening to " + httpServer.Addr)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -285,16 +282,28 @@ func (a *app) startHitsAggregator() {
 			counts = make(map[string]int)
 			// perform updates in a transaction
 			a.write.Lock()
+			defer a.write.Unlock()
 			conn, err := a.dbpool.Take(context.Background())
-			if err == nil {
-				_ = sqlitex.ExecuteTransient(conn, "BEGIN", nil)
-				for slug, cnt := range local {
-					_ = sqlitex.Execute(conn, "UPDATE redirect SET hits = hits + ? WHERE slug = ?", &sqlitex.ExecOptions{Args: []any{cnt, slug}})
-				}
-				_ = sqlitex.ExecuteTransient(conn, "COMMIT", nil)
-				a.dbpool.Put(conn)
+			if err != nil {
+				log.Println("Failed to flush hits:", err.Error())
+				return
 			}
-			a.write.Unlock()
+			defer a.dbpool.Put(conn)
+			if err := sqlitex.ExecuteTransient(conn, "BEGIN", nil); err != nil {
+				log.Println("Failed to flush hits:", err.Error())
+				return
+			}
+			for slug, cnt := range local {
+				if err := sqlitex.Execute(conn, "UPDATE redirect SET hits = hits + ? WHERE slug = ?", &sqlitex.ExecOptions{Args: []any{cnt, slug}}); err != nil {
+					log.Println("Failed to flush hits:", err.Error())
+					_ = sqlitex.ExecuteTransient(conn, "ROLLBACK", nil)
+					return
+				}
+			}
+			if err := sqlitex.ExecuteTransient(conn, "COMMIT", nil); err != nil {
+				log.Println("Failed to flush hits:", err.Error())
+				_ = sqlitex.ExecuteTransient(conn, "ROLLBACK", nil)
+			}
 		}
 		for {
 			select {
@@ -313,15 +322,36 @@ func (a *app) startHitsAggregator() {
 			}
 		}
 	})
-	// ensure aggregator is stopped on shutdown
-	a.shutdown.Add(func() {
-		a.hitsMu.Lock()
+}
+
+// stop shuts down the app in order: stop the HTTP server and wait for in-flight
+// requests, flush pending hits, then close the database.
+func (a *app) stop() {
+	a.serverMu.Lock()
+	httpServer := a.httpServer
+	a.serverMu.Unlock()
+	if httpServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Println("Error on server shutdown:", err.Error())
+		}
+		cancel()
+		log.Println("Stopped server")
+	}
+
+	// stop aggregator and wait for it and all fallback hit updates to finish
+	a.hitsMu.Lock()
+	if !a.hitsClosed {
 		a.hitsClosed = true
-		close(a.hitsChan)
-		a.hitsMu.Unlock()
-		// wait for goroutine to finish
-		a.hitsWG.Wait()
-	})
+		if a.hitsChan != nil {
+			close(a.hitsChan)
+		}
+	}
+	a.hitsMu.Unlock()
+	a.hitsWG.Wait()
+
+	_ = a.dbpool.Close()
+	log.Println("Closed database")
 }
 
 func (a *app) shortenTextHandler(w http.ResponseWriter, r *http.Request) {
