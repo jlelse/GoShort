@@ -126,4 +126,14 @@ func TestIncreaseHits(t *testing.T) {
 		waitForHits(t, shared, "source", initial+1, 2*time.Second)
 		assert.Equal(t, initial+1, readHits(t, shared, "source"))
 	})
+
+	t.Run("ignores hits once shutdown started", func(t *testing.T) {
+		shared := testApp(t)
+		initial := readHits(t, shared, "source")
+
+		closed := &app{config: shared.config, dbpool: shared.dbpool, hitsChan: make(chan string), hitsClosed: true}
+		closed.increaseHits("source")
+
+		assert.Equal(t, initial, readHits(t, shared, "source"))
+	})
 }

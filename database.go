@@ -24,14 +24,12 @@ func (a *app) openDatabase() (err error) {
 	if err != nil {
 		return err
 	}
-	a.shutdown.Add(func() {
-		_ = a.dbpool.Close()
-		log.Println("Closed database")
-	})
 	a.migrateDatabase()
 	// start hits aggregator
 	a.hitsChan = make(chan string, 1000)
 	a.startHitsAggregator()
+	// register ordered shutdown only once all state is initialized
+	a.shutdown.Add(a.stop)
 	return nil
 }
 
@@ -115,23 +113,36 @@ func (a *app) updateSlug(ctx context.Context, url, typeStr, slug string) error {
 }
 
 func (a *app) increaseHits(slug string) {
-	// Try to enqueue; if buffer is full, fall back to an asynchronous DB update so we don't drop hits.
+	// Try to enqueue while the aggregator is running; if the buffer is full, fall
+	// back to an asynchronous DB update so we don't drop hits. Once shutdown has
+	// started, new hits are ignored.
+	a.hitsMu.RLock()
+	if a.hitsClosed {
+		a.hitsMu.RUnlock()
+		return
+	}
 	select {
 	case a.hitsChan <- slug:
+		a.hitsMu.RUnlock()
 		return
 	default:
-		// Fallback: update DB in a goroutine (avoid blocking request handling). This ensures we don't drop hits.
-		go func(s string) {
-			a.write.Lock()
-			defer a.write.Unlock()
-			conn, err := a.dbpool.Take(context.Background())
-			if err != nil {
-				return
-			}
-			defer a.dbpool.Put(conn)
-			_ = sqlitex.Execute(conn, "UPDATE redirect SET hits = hits + 1 WHERE slug = ?", &sqlitex.ExecOptions{Args: []any{s}})
-		}(slug)
 	}
+	// Track the fallback before releasing the read lock so shutdown cannot wait
+	// before this goroutine is registered.
+	a.hitsWG.Add(1)
+	a.hitsMu.RUnlock()
+	// Fallback: update DB in a goroutine (avoid blocking request handling). This ensures we don't drop hits.
+	go func(s string) {
+		defer a.hitsWG.Done()
+		a.write.Lock()
+		defer a.write.Unlock()
+		conn, err := a.dbpool.Take(context.Background())
+		if err != nil {
+			return
+		}
+		defer a.dbpool.Put(conn)
+		_ = sqlitex.Execute(conn, "UPDATE redirect SET hits = hits + 1 WHERE slug = ?", &sqlitex.ExecOptions{Args: []any{s}})
+	}(slug)
 }
 
 func (a *app) slugExists(slug string) (exists bool, err error) {
