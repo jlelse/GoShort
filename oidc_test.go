@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,8 +65,24 @@ func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		code := r.PostFormValue("code")
-		if code == "invalid" {
+		switch code {
+		case "invalid":
 			http.Error(w, "invalid_grant", http.StatusBadRequest)
+			return
+		case "no-id-token":
+			writeJSON(w, map[string]any{
+				"access_token": "access",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+			})
+			return
+		case "bad-id-token":
+			writeJSON(w, map[string]any{
+				"access_token": "access",
+				"token_type":   "Bearer",
+				"expires_in":   3600,
+				"id_token":     "not-a-jwt",
+			})
 			return
 		}
 		idToken, err := f.idToken(code)
@@ -127,8 +145,6 @@ func testOIDCApp(t *testing.T, fake *fakeOIDCProvider) *app {
 	})
 	require.NoError(t, err)
 	app.oidc = provider
-	app.config.ShortUrl = "http://example.com"
-	app.config.DefaultUrl = "http://long.example.com"
 	return app
 }
 
@@ -150,12 +166,63 @@ func oidcLoginCookies(t *testing.T, router http.Handler) []*http.Cookie {
 	return w.Result().Cookies()
 }
 
+func TestNewOIDCProvider(t *testing.T) {
+	fake := newFakeOIDCProvider(t)
+
+	provider, err := newOIDCProvider(context.Background(), oidcConfig{
+		Issuer:       fake.server.URL,
+		ClientID:     fake.clientID,
+		ClientSecret: "secret",
+		RedirectURL:  "https://example.com/oidc/callback",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, provider.verifier)
+	assert.Equal(t, "https://example.com/oidc/callback", provider.oauth2.RedirectURL)
+	assert.Equal(t, []string{oidc.ScopeOpenID}, provider.oauth2.Scopes)
+	assert.Len(t, provider.secret, 32)
+	assert.True(t, provider.secure, "https redirect URLs must use secure cookies")
+}
+
+func TestNewOIDCProviderErrors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tests := []struct {
+		name string
+		cfg  oidcConfig
+	}{
+		{"missing issuer", oidcConfig{ClientID: "client", RedirectURL: "http://example.com/cb"}},
+		{"missing client id", oidcConfig{Issuer: "http://example.com", RedirectURL: "http://example.com/cb"}},
+		{"missing redirect url", oidcConfig{Issuer: "http://example.com", ClientID: "client"}},
+		{"unreachable issuer", oidcConfig{Issuer: "http://127.0.0.1:1", ClientID: "client", RedirectURL: "http://example.com/cb"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, err := newOIDCProvider(ctx, tc.cfg)
+			assert.Error(t, err)
+			assert.Nil(t, provider)
+		})
+	}
+}
+
+func TestRandomToken(t *testing.T) {
+	first, err := randomToken()
+	require.NoError(t, err)
+	second, err := randomToken()
+	require.NoError(t, err)
+
+	assert.NotEqual(t, first, second)
+	decoded, err := base64.RawURLEncoding.DecodeString(first)
+	require.NoError(t, err)
+	assert.Len(t, decoded, 32)
+}
+
 func TestOIDCLoginFlow(t *testing.T) {
 	fake := newFakeOIDCProvider(t)
 	app := testOIDCApp(t, fake)
-	defer closeTestApp(t, app)
 	router := app.initRouter()
 
+	// Unauthenticated request is redirected to the OIDC login while keeping the target.
 	req := httptest.NewRequest("GET", "http://example.com/l?sort=slug", nil)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
@@ -182,6 +249,12 @@ func TestOIDCLoginFlow(t *testing.T) {
 	stateCookie := findCookie(loginCookies, oidcStateCookie)
 	require.NotNil(t, stateCookie)
 	assert.Equal(t, authURL.Query().Get("state"), stateCookie.Value)
+	nonceCookie := findCookie(loginCookies, oidcNonceCookie)
+	require.NotNil(t, nonceCookie)
+	assert.Equal(t, authURL.Query().Get("nonce"), nonceCookie.Value)
+	redirectCookie := findCookie(loginCookies, oidcRedirectCookie)
+	require.NotNil(t, redirectCookie)
+	assert.Equal(t, "/l?sort=slug", redirectCookie.Value)
 
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -219,19 +292,18 @@ func TestOIDCLoginFlow(t *testing.T) {
 func TestOIDCSessionCookie(t *testing.T) {
 	fake := newFakeOIDCProvider(t)
 	app := testOIDCApp(t, fake)
-	defer closeTestApp(t, app)
 
-	t.Run("Valid session", func(t *testing.T) {
+	t.Run("valid session", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
 		req.AddCookie(app.oidc.sessionCookie(time.Now()))
 		assert.True(t, app.oidc.validSession(req))
 	})
-	t.Run("Expired session", func(t *testing.T) {
+	t.Run("expired session", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
 		req.AddCookie(app.oidc.sessionCookie(time.Now().Add(-2 * sessionLifetime)))
 		assert.False(t, app.oidc.validSession(req))
 	})
-	t.Run("Tampered session", func(t *testing.T) {
+	t.Run("tampered session", func(t *testing.T) {
 		cookie := app.oidc.sessionCookie(time.Now())
 		expiry, signature, ok := strings.Cut(cookie.Value, ".")
 		require.True(t, ok)
@@ -244,28 +316,83 @@ func TestOIDCSessionCookie(t *testing.T) {
 		req.AddCookie(cookie)
 		assert.False(t, app.oidc.validSession(req))
 	})
-	t.Run("Malformed session", func(t *testing.T) {
+	t.Run("malformed session", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
 		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "garbage"})
 		assert.False(t, app.oidc.validSession(req))
 	})
-	t.Run("Missing session", func(t *testing.T) {
+	t.Run("invalid signature encoding", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "http://example.com/l", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "123.!!!"})
+		assert.False(t, app.oidc.validSession(req))
+	})
+	t.Run("invalid expiry with valid signature", func(t *testing.T) {
+		expiry := "not-a-number"
+		value := expiry + "." + base64.RawURLEncoding.EncodeToString(app.oidc.sign(expiry))
+		req := httptest.NewRequest("GET", "http://example.com/l", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: value})
+		assert.False(t, app.oidc.validSession(req))
+	})
+	t.Run("missing session", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
 		assert.False(t, app.oidc.validSession(req))
 	})
 }
 
+func TestOIDCCookieAttributes(t *testing.T) {
+	now := time.Now()
+	for _, secure := range []bool{false, true} {
+		provider := &oidcProvider{secret: []byte("secret"), secure: secure}
+
+		session := provider.sessionCookie(now)
+		assert.Equal(t, sessionCookieName, session.Name)
+		assert.Equal(t, "/", session.Path)
+		assert.Equal(t, int(sessionLifetime.Seconds()), session.MaxAge)
+		assert.True(t, session.HttpOnly)
+		assert.Equal(t, http.SameSiteLaxMode, session.SameSite)
+		assert.Equal(t, secure, session.Secure)
+
+		temporary := provider.temporaryCookie(oidcStateCookie, "state")
+		assert.Equal(t, oidcStateCookie, temporary.Name)
+		assert.Equal(t, int(oidcCookieLifetime.Seconds()), temporary.MaxAge)
+		assert.True(t, temporary.HttpOnly)
+		assert.Equal(t, secure, temporary.Secure)
+
+		cleared := provider.clearCookie(oidcStateCookie)
+		assert.Empty(t, cleared.Value)
+		assert.Equal(t, -1, cleared.MaxAge)
+		assert.True(t, cleared.HttpOnly)
+		assert.Equal(t, secure, cleared.Secure)
+
+		req := httptest.NewRequest("GET", "http://example.com/l", nil)
+		req.AddCookie(session)
+		assert.True(t, provider.validSession(req))
+	}
+}
+
+func TestClearTemporaryCookies(t *testing.T) {
+	provider := &oidcProvider{secret: []byte("secret")}
+	w := httptest.NewRecorder()
+	provider.clearTemporaryCookies(w)
+
+	cookies := w.Result().Cookies()
+	require.Len(t, cookies, 3)
+	for _, name := range []string{oidcStateCookie, oidcNonceCookie, oidcRedirectCookie} {
+		cookie := findCookie(cookies, name)
+		require.NotNil(t, cookie, "missing cleared cookie %q", name)
+		assert.Equal(t, -1, cookie.MaxAge)
+	}
+}
+
 func TestOIDCLoginMiddleware(t *testing.T) {
 	fake := newFakeOIDCProvider(t)
 	app := testOIDCApp(t, fake)
-	app.config.Password = "abc"
-	defer closeTestApp(t, app)
 
 	handler := app.loginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 	}))
 
-	t.Run("Redirects to OIDC login", func(t *testing.T) {
+	t.Run("redirects to OIDC login", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l?sort=slug", nil)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
@@ -273,21 +400,21 @@ func TestOIDCLoginMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
 		assert.Equal(t, "/oidc/login?redirect=%2Fl%3Fsort%3Dslug", resp.Header.Get("Location"))
 	})
-	t.Run("Session grants access", func(t *testing.T) {
+	t.Run("session grants access", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
 		req.AddCookie(app.oidc.sessionCookie(time.Now()))
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusNotModified, w.Result().StatusCode)
 	})
-	t.Run("Password still grants access", func(t *testing.T) {
+	t.Run("password still grants access", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
-		req.SetBasicAuth("username", "abc")
+		req.SetBasicAuth("username", testPassword)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusNotModified, w.Result().StatusCode)
 	})
-	t.Run("Wrong password is rejected", func(t *testing.T) {
+	t.Run("wrong password is rejected", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l", nil)
 		req.SetBasicAuth("username", "wrong")
 		w := httptest.NewRecorder()
@@ -296,7 +423,7 @@ func TestOIDCLoginMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 		assert.NotEmpty(t, resp.Header.Get("WWW-Authenticate"))
 	})
-	t.Run("Wrong password query is rejected", func(t *testing.T) {
+	t.Run("wrong password query is rejected", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/l?password=wrong", nil)
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
@@ -307,7 +434,6 @@ func TestOIDCLoginMiddleware(t *testing.T) {
 func TestOIDCCallbackErrors(t *testing.T) {
 	fake := newFakeOIDCProvider(t)
 	app := testOIDCApp(t, fake)
-	defer closeTestApp(t, app)
 	router := app.initRouter()
 
 	call := func(t *testing.T, requestURL string, cookies []*http.Cookie) int {
@@ -321,35 +447,62 @@ func TestOIDCCallbackErrors(t *testing.T) {
 		return w.Result().StatusCode
 	}
 
-	t.Run("Provider error", func(t *testing.T) {
+	t.Run("provider error", func(t *testing.T) {
 		cookies := oidcLoginCookies(t, router)
 		status := call(t, "http://example.com/oidc/callback?error=access_denied", cookies)
 		assert.Equal(t, http.StatusBadRequest, status)
 	})
-	t.Run("Missing state cookie", func(t *testing.T) {
+	t.Run("missing state cookie", func(t *testing.T) {
 		status := call(t, "http://example.com/oidc/callback?state=abc&code=abc", nil)
 		assert.Equal(t, http.StatusBadRequest, status)
 	})
-	t.Run("State mismatch", func(t *testing.T) {
+	t.Run("state mismatch", func(t *testing.T) {
 		cookies := oidcLoginCookies(t, router)
 		status := call(t, "http://example.com/oidc/callback?state=wrong&code=abc", cookies)
 		assert.Equal(t, http.StatusBadRequest, status)
 	})
-	t.Run("Missing code", func(t *testing.T) {
+	t.Run("missing nonce cookie", func(t *testing.T) {
+		cookies := oidcLoginCookies(t, router)
+		state := findCookie(cookies, oidcStateCookie)
+		require.NotNil(t, state)
+		var withoutNonce []*http.Cookie
+		for _, cookie := range cookies {
+			if cookie.Name != oidcNonceCookie {
+				withoutNonce = append(withoutNonce, cookie)
+			}
+		}
+		status := call(t, "http://example.com/oidc/callback?state="+state.Value+"&code=abc", withoutNonce)
+		assert.Equal(t, http.StatusBadRequest, status)
+	})
+	t.Run("missing code", func(t *testing.T) {
 		cookies := oidcLoginCookies(t, router)
 		state := findCookie(cookies, oidcStateCookie)
 		require.NotNil(t, state)
 		status := call(t, "http://example.com/oidc/callback?state="+state.Value, cookies)
 		assert.Equal(t, http.StatusBadRequest, status)
 	})
-	t.Run("Token exchange failure", func(t *testing.T) {
+	t.Run("token exchange failure", func(t *testing.T) {
 		cookies := oidcLoginCookies(t, router)
 		state := findCookie(cookies, oidcStateCookie)
 		require.NotNil(t, state)
 		status := call(t, "http://example.com/oidc/callback?state="+state.Value+"&code=invalid", cookies)
 		assert.Equal(t, http.StatusUnauthorized, status)
 	})
-	t.Run("Nonce mismatch", func(t *testing.T) {
+	t.Run("missing id token", func(t *testing.T) {
+		cookies := oidcLoginCookies(t, router)
+		state := findCookie(cookies, oidcStateCookie)
+		require.NotNil(t, state)
+		status := call(t, "http://example.com/oidc/callback?state="+state.Value+"&code=no-id-token", cookies)
+		assert.Equal(t, http.StatusUnauthorized, status)
+	})
+	t.Run("invalid id token", func(t *testing.T) {
+		cookies := oidcLoginCookies(t, router)
+		state := findCookie(cookies, oidcStateCookie)
+		require.NotNil(t, state)
+		status := call(t, "http://example.com/oidc/callback?state="+state.Value+"&code=bad-id-token", cookies)
+		assert.Equal(t, http.StatusUnauthorized, status)
+	})
+	t.Run("nonce mismatch", func(t *testing.T) {
 		cookies := oidcLoginCookies(t, router)
 		state := findCookie(cookies, oidcStateCookie)
 		require.NotNil(t, state)
@@ -361,10 +514,9 @@ func TestOIDCCallbackErrors(t *testing.T) {
 func TestOIDCRedirectTarget(t *testing.T) {
 	fake := newFakeOIDCProvider(t)
 	app := testOIDCApp(t, fake)
-	defer closeTestApp(t, app)
 	router := app.initRouter()
 
-	t.Run("Rejects external redirect at login", func(t *testing.T) {
+	t.Run("rejects external redirect at login", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://example.com/oidc/login?redirect=%2F%2Fevil.example", nil)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
@@ -375,7 +527,7 @@ func TestOIDCRedirectTarget(t *testing.T) {
 		assert.Equal(t, "/", redirectCookie.Value)
 	})
 
-	t.Run("Rejects external redirect cookie at callback", func(t *testing.T) {
+	t.Run("rejects external redirect cookie at callback", func(t *testing.T) {
 		cookies := oidcLoginCookies(t, router)
 		state := findCookie(cookies, oidcStateCookie)
 		nonce := findCookie(cookies, oidcNonceCookie)
@@ -402,8 +554,6 @@ func TestOIDCRedirectTarget(t *testing.T) {
 
 func TestOIDCDisabled(t *testing.T) {
 	app := testApp(t)
-	defer closeTestApp(t, app)
-
 	router := app.initRouter()
 
 	req := httptest.NewRequest("GET", "http://example.com/oidc/login", nil)
